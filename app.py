@@ -528,6 +528,13 @@ def show_comment_analysis_page():
                         "total_tokens": total_tokens,
                         "estimated_cost_usd": estimated_cost
                     }
+                    
+                    # デバッグ情報を出力（トークン使用量が0の場合の原因特定用）
+                    if total_tokens == 0:
+                        st.warning(f"⚠️ トークン使用量が0です。分析されたコメント数: {len(analyzed_df)}")
+                else:
+                    # api_usage_infoが空の場合の警告
+                    st.warning("⚠️ API使用量情報が取得できませんでした。")
                 
                 # CSVファイルを自動生成（分析完了時に自動実行）
                 try:
@@ -810,7 +817,7 @@ def show_comment_analysis_page():
 def show_question_answer_page():
     """質問回答判定機能のページを表示"""
     st.header("📝 質問回答判定機能")
-    st.info("質問CSVに対して回答状況を判定します。文字起こしテキストデータと人間が判定したCSVデータの両方を使用できます。")
+    st.info("人間が判定したCSVファイルから質問を抽出し、回答状況を判定します。文字起こしテキストファイル（Q&A形式）も使用して回答状況を補完できます。")
     
     # セッションステートの初期化
     if "question_csv_data" not in st.session_state:
@@ -825,372 +832,405 @@ def show_question_answer_page():
     st.info("💡 ファイルをドラッグアンドドロップするか、クリックしてファイルを選択してください。")
     
     # 縦列で並べる
-    transcript_file = st.file_uploader(
-        "📄 文字起こしテキストファイルをアップロード（ドラッグ&ドロップ可）",
-        type=["txt", "csv"],
-        key="transcript_upload",
-        help="文字起こしテキストファイルをドラッグアンドドロップするか、クリックして選択してください。"
-    )
-    
     manual_csv_file = st.file_uploader(
-        "📊 人間が判定したCSVファイルをアップロード（ドラッグ&ドロップ可）",
+        "📊 人間が判定したCSVファイルをアップロード（必須、ドラッグ&ドロップ可）",
         type=["csv"],
         key="manual_csv_upload",
-        help="人間が判定したCSVファイルをドラッグアンドドロップするか、クリックして選択してください。"
+        help="人間が判定したCSVファイルをドラッグアンドドロップするか、クリックして選択してください。質問列が含まれている必要があります。"
     )
     
-    question_file = st.file_uploader(
-        "❓ 質問CSVファイルをアップロード（ドラッグ&ドロップ可）",
-        type=["csv"],
-        key="question_csv_upload",
-        help="質問CSVファイルをドラッグアンドドロップするか、クリックして選択してください。"
+    transcript_file = st.file_uploader(
+        "📄 文字起こしテキストファイルをアップロード（オプション、ドラッグ&ドロップ可）",
+        type=["txt", "csv"],
+        key="transcript_upload",
+        help="文字起こしテキストファイル（Q&A形式）をドラッグアンドドロップするか、クリックして選択してください。回答状況の判定に使用されます。"
     )
     
-    # 判定開始ボタン（質問CSVは必須、他の2つはどちらか1つ以上必要）
-    if question_file:
-        if transcript_file or manual_csv_file:
-            if st.button("判定を開始", type="primary"):
-                try:
-                    # ファイルを一時保存
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp_question:
-                        tmp_question.write(question_file.getvalue())
-                        question_path = tmp_question.name
+    # 判定開始ボタン（人間が判定したCSVファイルは必須）
+    if manual_csv_file:
+        if st.button("判定を開始", type="primary"):
+            try:
+                # ファイルを一時保存
+                transcript_path = None
+                manual_path = None
+                
+                if manual_csv_file:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp_manual:
+                        tmp_manual.write(manual_csv_file.getvalue())
+                        manual_path = tmp_manual.name
+                
+                if transcript_file:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as tmp_transcript:
+                        tmp_transcript.write(transcript_file.getvalue())
+                        transcript_path = tmp_transcript.name
+                
+                # 判定処理
+                # プログレスバー
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                
+                # 開始時刻を記録
+                start_time = time.time()
+                
+                def update_progress(current, total):
+                    progress = current / total
+                    progress_bar.progress(progress)
                     
-                    transcript_path = None
-                    manual_path = None
+                    # 経過時間の計算
+                    elapsed_time = time.time() - start_time
+                    elapsed_seconds = int(elapsed_time)
+                    hours = elapsed_seconds // 3600
+                    minutes = (elapsed_seconds % 3600) // 60
+                    seconds = elapsed_seconds % 60
+                    elapsed_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
                     
-                    if transcript_file:
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as tmp_transcript:
-                            tmp_transcript.write(transcript_file.getvalue())
-                            transcript_path = tmp_transcript.name
-                    
-                    if manual_csv_file:
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp_manual:
-                            tmp_manual.write(manual_csv_file.getvalue())
-                            manual_path = tmp_manual.name
-                    
-                    # 判定処理
-                    with st.spinner("回答状況を判定中..."):
-                        from utils.transcript_parser import parse_transcript
-                        from utils.question_answer_matcher import match_questions_with_transcript, match_questions_with_manual_csv
+                    # 予想完了時間の計算
+                    if current > 0:
+                        avg_time_per_item = elapsed_time / current
+                        remaining_items = total - current
+                        estimated_remaining = avg_time_per_item * remaining_items
+                        estimated_str = format_remaining_time(estimated_remaining)
                         
-                        # 質問CSVを読み込み
-                        question_df = pd.read_csv(question_path, encoding='utf-8-sig')
-                        result_df = question_df.copy()
+                        status_text.text(
+                            f"進行中: {current}/{total} ({progress*100:.1f}%)\n"
+                            f"経過時間: {elapsed_str}\n"
+                            f"予想完了時間: {estimated_str}"
+                        )
+                    else:
+                        status_text.text(f"進行中: {current}/{total} ({progress*100:.1f}%)")
+                
+                with st.spinner("回答状況を判定中..."):
+                    from utils.transcript_parser import parse_qa_transcript
+                    from utils.question_answer_matcher import match_questions_with_qa_transcript, match_questions_with_manual_csv
+                    
+                    # 人間が判定したCSVから質問を抽出
+                    if not manual_path:
+                        st.error("❌ 人間が判定したCSVファイルが必要です。")
+                        return
+                    
+                    # 進捗: ステップ1 - CSV読み込み開始
+                    total_steps = 4
+                    current_step = 1
+                    update_progress(current_step, total_steps)
+                    
+                    # ヘッダー行を自動検出する関数
+                    def detect_manual_csv_header(file_path: str, expected_columns: list = None) -> int:
+                        """人間が判定したCSVのヘッダー行を検出"""
+                        if expected_columns is None:
+                            # 「回答済」と「回答済み」の両方を検索対象に含める
+                            expected_columns = ['回答済み', '回答済', 'タイムスタンプ', 'ユーザー名', '質問', '回答方法', '回答']
                         
-                        # 回答状況列と回答方法列を初期化
-                        result_df['回答状況'] = False
-                        result_df['回答方法'] = ''
-                        
-                        # 文字起こしテキストから判定
-                        transcript_data = None
-                        if transcript_path:
-                            # 文字起こしテキストをパース
-                            transcript_data = parse_transcript(transcript_path)
+                        try:
+                            with open(file_path, 'r', encoding='utf-8-sig') as f:
+                                lines = f.readlines()
                             
-                            # パース結果の統計情報を表示
-                            if len(transcript_data) > 0:
-                                st.success(f"✅ 文字起こしデータのパース成功: {len(transcript_data)}件の回答箇所を抽出しました")
+                            # 最初の10行をチェック
+                            for row_idx in range(min(10, len(lines))):
+                                line = lines[row_idx].strip()
+                                # タブ区切りとカンマ区切りの両方を試す
+                                for sep in ['\t', ',']:
+                                    columns = [col.strip() for col in line.split(sep)]
+                                    # 「質問」列が含まれているか確認（最優先）
+                                    if '質問' in columns:
+                                        # 期待される列名が含まれているかも確認
+                                        if any(col in columns for col in expected_columns):
+                                            print(f"DEBUG: ヘッダー行を検出 - 行{row_idx}: {columns}", file=sys.stderr)
+                                            return row_idx
+                        except Exception as e:
+                            print(f"DEBUG: ヘッダー検出エラー: {e}", file=sys.stderr)
+                            pass
+                        return 0  # 見つからない場合は0行目を返す
+                    
+                    # ヘッダー行を検出
+                    header_row = detect_manual_csv_header(manual_path)
+                    
+                    # 区切り文字を自動検出する関数
+                    def detect_delimiter(file_path: str, header_row: int) -> str:
+                        """CSVファイルの区切り文字を自動検出"""
+                        try:
+                            with open(file_path, 'r', encoding='utf-8-sig') as f:
+                                lines = f.readlines()
+                            
+                            if header_row < len(lines):
+                                header_line = lines[header_row].strip()
                                 
-                                # 話者ごとの統計
-                                speaker_counts = {}
-                                for answer in transcript_data:
-                                    speaker = answer.get('speaker', '不明')
-                                    speaker_counts[speaker] = speaker_counts.get(speaker, 0) + 1
+                                # タブとカンマの数をカウント
+                                tab_count = header_line.count('\t')
+                                comma_count = header_line.count(',')
                                 
-                                if speaker_counts:
-                                    speaker_info = ", ".join([f"{speaker}: {count}件" for speaker, count in speaker_counts.items()])
-                                    st.info(f"📊 話者別の回答数: {speaker_info}")
-                            else:
-                                st.warning("⚠️ 文字起こしデータから回答箇所を抽出できませんでした。ファイル形式を確認してください。")
+                                print(f"DEBUG: 区切り文字検出 - タブ数: {tab_count}, カンマ数: {comma_count}", file=sys.stderr)
+                                
+                                # より多い方を区切り文字として使用
+                                if tab_count > comma_count and tab_count > 0:
+                                    print("DEBUG: タブ区切りを検出", file=sys.stderr)
+                                    return '\t'
+                                elif comma_count > 0:
+                                    print("DEBUG: カンマ区切りを検出", file=sys.stderr)
+                                    return ','
+                                
+                                # どちらもない場合は、次のデータ行をチェック
+                                if header_row + 1 < len(lines):
+                                    data_line = lines[header_row + 1].strip()
+                                    tab_count = data_line.count('\t')
+                                    comma_count = data_line.count(',')
+                                    
+                                    print(f"DEBUG: データ行で区切り文字検出 - タブ数: {tab_count}, カンマ数: {comma_count}", file=sys.stderr)
+                                    
+                                    if tab_count > comma_count and tab_count > 0:
+                                        return '\t'
+                                    elif comma_count > 0:
+                                        return ','
+                        except Exception as e:
+                            print(f"DEBUG: 区切り文字検出エラー: {e}", file=sys.stderr)
+                            pass
+                        
+                        # デフォルトはカンマ
+                        return ','
+                    
+                    # 区切り文字を自動検出
+                    delimiter = detect_delimiter(manual_path, header_row)
+                    
+                    # 人間が判定したCSVを読み込み
+                    try:
+                        manual_df = pd.read_csv(
+                            manual_path, 
+                            encoding='utf-8-sig', 
+                            sep=delimiter, 
+                            header=header_row,
+                            skipinitialspace=True,
+                            on_bad_lines='skip'  # 不正な行をスキップ
+                        )
+                        
+                        print(f"DEBUG: CSV読み込み成功。区切り文字: {repr(delimiter)}, 列数: {len(manual_df.columns)}, 行数: {len(manual_df)}", file=sys.stderr)
+                        
+                        # 列が1つしかない場合は、手動で分割を試みる
+                        if len(manual_df.columns) == 1:
+                            st.warning("⚠️ CSVが正しくパースされていません。手動で分割を試みます...")
                             
-                            # サンプルデータのプレビュー（最初の3件）
-                            if len(transcript_data) > 0:
-                                with st.expander("🔍 文字起こしデータのサンプル（最初の3件）"):
-                                    for i, answer in enumerate(transcript_data[:3]):
-                                        st.text(f"【{i+1}】話者: {answer.get('speaker', 'N/A')}, 開始時間: {answer.get('start_time', 'N/A')}, 終了時間: {answer.get('end_time', 'N/A')}")
-                                        st.text(f"内容: {answer.get('text', '')[:100]}...")
-                                        st.text("---")
+                            # ヘッダー行を読み込んで列名を取得
+                            with open(manual_path, 'r', encoding='utf-8-sig') as f:
+                                lines = f.readlines()
+                                header_line = lines[header_row].strip()
+                                
+                                # カンマとタブの両方で試す
+                                if ',' in header_line:
+                                    new_columns = [col.strip() for col in header_line.split(',')]
+                                    delimiter = ','
+                                elif '\t' in header_line:
+                                    new_columns = [col.strip() for col in header_line.split('\t')]
+                                    delimiter = '\t'
+                                else:
+                                    # デフォルトはカンマ
+                                    new_columns = [col.strip() for col in header_line.split(',')]
+                                    delimiter = ','
                             
-                            # 質問と回答を照合
-                            transcript_result = match_questions_with_transcript(question_df, transcript_data)
+                            print(f"DEBUG: 手動分割を試みます。区切り文字: {repr(delimiter)}, 列数: {len(new_columns)}", file=sys.stderr)
+                            
+                            # データを再読み込み（列名を手動指定）
+                            manual_df = pd.read_csv(
+                                manual_path,
+                                encoding='utf-8-sig',
+                                sep=delimiter,
+                                header=None,
+                                skiprows=header_row + 1,
+                                names=new_columns,
+                                skipinitialspace=True,
+                                on_bad_lines='skip'
+                            )
+                            
+                            print(f"DEBUG: 手動分割成功。列数: {len(manual_df.columns)}, 行数: {len(manual_df)}", file=sys.stderr)
+                    
+                    except Exception as e:
+                        st.error(f"❌ CSV読み込みエラー: {e}")
+                        print(f"DEBUG: CSV読み込みエラー: {e}", file=sys.stderr)
+                        st.exception(e)
+                        return
+                    
+                    # 質問列を特定
+                    question_column = None
+                    for col in manual_df.columns:
+                        col_stripped = col.strip()
+                        if col_stripped == '質問':
+                            question_column = col
+                            break
+                    
+                    if question_column is None:
+                        for col in manual_df.columns:
+                            col_stripped = col.strip()
+                            if '質問' in col_stripped:
+                                question_column = col
+                                break
+                    
+                    if question_column is None:
+                        possible_column_names = ['original_text', 'コメント', 'text']
+                        for col in manual_df.columns:
+                            col_stripped = col.strip()
+                            if col_stripped in possible_column_names:
+                                question_column = col
+                                break
+                    
+                    if question_column is None:
+                        st.error(f"❌ 人間が判定したCSVに「質問」という項目名の列が見つかりません。利用可能な列: {', '.join(manual_df.columns.tolist())}")
+                        return
+                    
+                    st.info(f"✅ 質問列を検出: {question_column}")
+                    
+                    # 人間が判定したCSVからすべての質問行を抽出（質問列が空でない行）
+                    question_mask = manual_df[question_column].notna() & (manual_df[question_column].astype(str).str.strip() != '') & (manual_df[question_column].astype(str).str.strip() != 'nan')
+                    question_df = manual_df[question_mask].copy()
+                    
+                    if len(question_df) == 0:
+                        st.error("❌ 質問を抽出できませんでした。質問列にデータが含まれていることを確認してください。")
+                        return
+                    
+                    st.success(f"✅ {len(question_df)}件の質問を抽出しました")
+                    
+                    # 進捗: ステップ2 - 質問抽出完了
+                    current_step = 2
+                    update_progress(current_step, total_steps)
+                    
+                    # 質問をDataFrameに変換（必要な列を追加）
+                    if 'original_text' not in question_df.columns:
+                        question_df['original_text'] = question_df[question_column]
+                    
+                    # inserted_at列を追加（タイムスタンプ列があれば使用、なければ空）
+                    if 'inserted_at' not in question_df.columns:
+                        if 'タイムスタンプ' in question_df.columns:
+                            question_df['inserted_at'] = question_df['タイムスタンプ']
+                        elif '配信時間' in question_df.columns:
+                            question_df['inserted_at'] = question_df['配信時間']
+                        else:
+                            question_df['inserted_at'] = ''
+                    
+                    result_df = question_df.copy()
+                    
+                    # 回答状況列と回答方法列、アーカイブから判断した回答状況列を初期化
+                    result_df['回答状況'] = False
+                    result_df['回答方法'] = ''
+                    result_df['アーカイブから判断した回答状況'] = False
+                    
+                    # 文字起こしテキストファイル（Q&A形式）をパース（オプション）
+                    qa_data = None
+                    if transcript_path:
+                        # 進捗: ステップ3 - 文字起こしテキスト照合開始
+                        current_step = 3
+                        update_progress(current_step, total_steps)
+                        
+                        from utils.transcript_parser import parse_qa_transcript
+                        qa_data = parse_qa_transcript(transcript_path)
+                        
+                        if len(qa_data) > 0:
+                            st.success(f"✅ 文字起こしデータのパース成功: {len(qa_data)}件のQ&Aペアを抽出しました")
+                            
+                            # 文字起こしテキスト内の回答と照合
+                            qa_result = match_questions_with_qa_transcript(question_df, qa_data)
                             
                             # 照合結果の統計
-                            transcript_matched = transcript_result['回答状況'].sum()
-                            st.info(f"✅ 文字起こしテキストからの照合: {transcript_matched}件の質問が回答済みとして判定されました")
+                            archive_matched = qa_result['アーカイブから判断した回答状況'].sum() if 'アーカイブから判断した回答状況' in qa_result.columns else 0
+                            st.info(f"✅ アーカイブから判断した回答済: {archive_matched}件")
                             
-                            # 照合失敗の詳細情報を表示
-                            if transcript_matched == 0:
-                                st.warning("⚠️ 照合が失敗しました。ターミナルのデバッグ出力を確認してください。")
-                            
-                            # 結果を統合（回答状況がTRUEの場合は上書き、回答方法も更新）
+                            # 結果を統合
                             for idx in result_df.index:
-                                if transcript_result.at[idx, '回答状況']:
-                                    result_df.at[idx, '回答状況'] = True
-                                    result_df.at[idx, '回答方法'] = transcript_result.at[idx, '回答方法']
-                        
-                        # 人間が判定したCSVから判定
-                        if manual_path:
-                            # ヘッダー行を自動検出する関数
-                            def detect_manual_csv_header(file_path: str, expected_columns: list = None) -> int:
-                                """人間が判定したCSVのヘッダー行を検出"""
-                                if expected_columns is None:
-                                    # 「回答済」と「回答済み」の両方を検索対象に含める
-                                    expected_columns = ['回答済み', '回答済', 'タイムスタンプ', 'ユーザー名', '質問', '回答方法', '回答']
-                                
-                                try:
-                                    with open(file_path, 'r', encoding='utf-8-sig') as f:
-                                        lines = f.readlines()
-                                    
-                                    # 最初の10行をチェック
-                                    for row_idx in range(min(10, len(lines))):
-                                        line = lines[row_idx].strip()
-                                        # タブ区切りとカンマ区切りの両方を試す
-                                        for sep in ['\t', ',']:
-                                            columns = [col.strip() for col in line.split(sep)]
-                                            # 「質問」列が含まれているか確認（最優先）
-                                            if '質問' in columns:
-                                                # 期待される列名が含まれているかも確認
-                                                if any(col in columns for col in expected_columns):
-                                                    print(f"DEBUG: ヘッダー行を検出 - 行{row_idx}: {columns}", file=sys.stderr)
-                                                    return row_idx
-                                except Exception as e:
-                                    print(f"DEBUG: ヘッダー検出エラー: {e}", file=sys.stderr)
-                                    pass
-                                return 0  # 見つからない場合は0行目を返す
-                            
-                            # ヘッダー行を検出
-                            header_row = detect_manual_csv_header(manual_path)
-                            st.info(f"DEBUG: 検出されたヘッダー行: {header_row}行目（0始まりなので、実際は{header_row+1}行目）")
-                            
-                            # 検出されたヘッダー行の実際の内容を表示
-                            try:
-                                with open(manual_path, 'r', encoding='utf-8-sig') as f:
-                                    lines = f.readlines()
-                                    if header_row < len(lines):
-                                        header_line = lines[header_row].strip()
-                                        st.info(f"DEBUG: 検出されたヘッダー行の内容: {header_line}")
-                            except Exception as e:
-                                st.warning(f"DEBUG: ヘッダー行の内容を読み込めませんでした: {e}")
-                            
-                            # 区切り文字を自動検出する関数
-                            def detect_delimiter(file_path: str, header_row: int) -> str:
-                                """CSVファイルの区切り文字を自動検出"""
-                                try:
-                                    with open(file_path, 'r', encoding='utf-8-sig') as f:
-                                        lines = f.readlines()
-                                    
-                                    if header_row < len(lines):
-                                        header_line = lines[header_row].strip()
-                                        
-                                        # タブとカンマの数をカウント
-                                        tab_count = header_line.count('\t')
-                                        comma_count = header_line.count(',')
-                                        
-                                        print(f"DEBUG: 区切り文字検出 - タブ数: {tab_count}, カンマ数: {comma_count}", file=sys.stderr)
-                                        
-                                        # より多い方を区切り文字として使用
-                                        if tab_count > comma_count and tab_count > 0:
-                                            print("DEBUG: タブ区切りを検出", file=sys.stderr)
-                                            return '\t'
-                                        elif comma_count > 0:
-                                            print("DEBUG: カンマ区切りを検出", file=sys.stderr)
-                                            return ','
-                                        
-                                        # どちらもない場合は、次のデータ行をチェック
-                                        if header_row + 1 < len(lines):
-                                            data_line = lines[header_row + 1].strip()
-                                            tab_count = data_line.count('\t')
-                                            comma_count = data_line.count(',')
-                                            
-                                            print(f"DEBUG: データ行で区切り文字検出 - タブ数: {tab_count}, カンマ数: {comma_count}", file=sys.stderr)
-                                            
-                                            if tab_count > comma_count and tab_count > 0:
-                                                return '\t'
-                                            elif comma_count > 0:
-                                                return ','
-                                except Exception as e:
-                                    print(f"DEBUG: 区切り文字検出エラー: {e}", file=sys.stderr)
-                                    pass
-                                
-                                # デフォルトはカンマ
-                                return ','
-                            
-                            # 区切り文字を自動検出
-                            delimiter = detect_delimiter(manual_path, header_row)
-                            
-                            # 人間が判定したCSVを読み込み
-                            try:
-                                manual_df = pd.read_csv(
-                                    manual_path, 
-                                    encoding='utf-8-sig', 
-                                    sep=delimiter, 
-                                    header=header_row,
-                                    skipinitialspace=True,
-                                    on_bad_lines='skip'  # 不正な行をスキップ
-                                )
-                                
-                                print(f"DEBUG: CSV読み込み成功。区切り文字: {repr(delimiter)}, 列数: {len(manual_df.columns)}, 行数: {len(manual_df)}", file=sys.stderr)
-                                st.info(f"DEBUG: CSV読み込み成功。区切り文字: {repr(delimiter)}, 列数: {len(manual_df.columns)}, 行数: {len(manual_df)}")
-                                st.info(f"DEBUG: 列名: {list(manual_df.columns)}")
-                                
-                                # 列が1つしかない場合は、手動で分割を試みる
-                                if len(manual_df.columns) == 1:
-                                    st.warning("⚠️ CSVが正しくパースされていません。手動で分割を試みます...")
-                                    
-                                    # ヘッダー行を読み込んで列名を取得
-                                    with open(manual_path, 'r', encoding='utf-8-sig') as f:
-                                        lines = f.readlines()
-                                        header_line = lines[header_row].strip()
-                                        
-                                        # カンマとタブの両方で試す
-                                        if ',' in header_line:
-                                            new_columns = [col.strip() for col in header_line.split(',')]
-                                            delimiter = ','
-                                        elif '\t' in header_line:
-                                            new_columns = [col.strip() for col in header_line.split('\t')]
-                                            delimiter = '\t'
-                                        else:
-                                            # デフォルトはカンマ
-                                            new_columns = [col.strip() for col in header_line.split(',')]
-                                            delimiter = ','
-                                    
-                                    print(f"DEBUG: 手動分割を試みます。区切り文字: {repr(delimiter)}, 列数: {len(new_columns)}", file=sys.stderr)
-                                    
-                                    # データを再読み込み（列名を手動指定）
-                                    manual_df = pd.read_csv(
-                                        manual_path,
-                                        encoding='utf-8-sig',
-                                        sep=delimiter,
-                                        header=None,
-                                        skiprows=header_row + 1,
-                                        names=new_columns,
-                                        skipinitialspace=True,
-                                        on_bad_lines='skip'
-                                    )
-                                    
-                                    print(f"DEBUG: 手動分割成功。列数: {len(manual_df.columns)}, 行数: {len(manual_df)}", file=sys.stderr)
-                                    st.info(f"DEBUG: 手動分割成功。列数: {len(manual_df.columns)}, 列名: {list(manual_df.columns)}")
-                                
-                            except Exception as e:
-                                st.error(f"❌ CSV読み込みエラー: {e}")
-                                print(f"DEBUG: CSV読み込みエラー: {e}", file=sys.stderr)
-                                st.exception(e)
-                                manual_df = None  # エラーが発生した場合は後続の処理をスキップ
-                            
-                            # manual_dfが正常に読み込まれた場合のみ処理を続行
-                            if manual_df is None:
-                                st.error("❌ CSVの読み込みに失敗したため、人間が判定したCSVからの照合をスキップします。")
-                            else:
-                                st.info(f"📋 列名: {', '.join(manual_df.columns.tolist())}")
-                                
-                                # データのプレビューを表示（最初の5行）
-                                with st.expander("🔍 読み込まれたデータのプレビュー（最初の5行）"):
-                                    st.dataframe(manual_df.head(5), use_container_width=True)
-                                
-                                # データ検証: 回答済列の値の分布を表示
-                                answered_col = None
-                                if '回答済' in manual_df.columns:
-                                    answered_col = '回答済'
-                                elif '回答済み' in manual_df.columns:
-                                    answered_col = '回答済み'
-                                
-                                if answered_col:
-                                    value_counts = manual_df[answered_col].value_counts()
-                                    st.info(f"📈 回答済列の値の分布: {dict(value_counts)}")
-                                    
-                                    # TRUEの行の質問テキストを表示（最初の5件）
-                                    true_rows = manual_df[manual_df[answered_col].astype(str).str.upper().isin(['TRUE', '1', 'T', 'YES', 'Y'])]
-                                    if len(true_rows) > 0:
-                                        question_col = None
-                                        for col in ['質問', 'original_text', 'コメント', 'text']:
-                                            if col in manual_df.columns:
-                                                question_col = col
-                                                break
-                                        if question_col:
-                                            st.info(f"✅ 回答済み（TRUE）の質問数: {len(true_rows)}件")
-                                            with st.expander("🔍 回答済み（TRUE）の質問のサンプル（最初の5件）"):
-                                                st.dataframe(true_rows[[answered_col, question_col]].head(5), use_container_width=True)
-                                else:
-                                    st.warning("⚠️ 「回答済」または「回答済み」列が見つかりませんでした。")
-                                
-                                # 質問と回答を照合（文字起こしテキストがアップロードされている場合は渡す）
-                                if transcript_data:
-                                    st.info(f"📝 文字起こしテキストも参照して照合します（{len(transcript_data)}件の回答箇所）")
-                                
-                                manual_result = match_questions_with_manual_csv(question_df, manual_df, transcript_data)
-                                
-                                # 照合結果の統計
-                                manual_matched = manual_result['回答状況'].sum()
-                                st.info(f"✅ 人間が判定したCSVからの照合: {manual_matched}件の質問が回答済みとして判定されました")
-                                
-                                # 照合失敗の詳細情報を表示
-                                if manual_matched == 0:
-                                    st.warning("⚠️ 照合が失敗しました。ターミナルのデバッグ出力を確認してください。")
-                                
-                                # 照合結果のプレビュー（最初の5件）
-                                if manual_matched > 0:
-                                    matched_preview = manual_result[manual_result['回答状況']].head(5)
-                                    with st.expander("🔍 照合成功した質問のプレビュー（最初の5件）"):
-                                        st.dataframe(matched_preview[['回答状況', '回答方法'] + [col for col in matched_preview.columns if col not in ['回答状況', '回答方法']]], use_container_width=True)
-                                
-                                # 結果を統合（回答状況がTRUEの場合は上書き、回答方法も更新）
-                                for idx in result_df.index:
-                                    if manual_result.at[idx, '回答状況']:
+                                if idx in qa_result.index:
+                                    if qa_result.at[idx, 'アーカイブから判断した回答状況']:
+                                        result_df.at[idx, 'アーカイブから判断した回答状況'] = True
                                         result_df.at[idx, '回答状況'] = True
-                                        # 回答方法が既に設定されている場合は統合（運営コメントを優先）
-                                        if manual_result.at[idx, '回答方法']:
-                                            result_df.at[idx, '回答方法'] = manual_result.at[idx, '回答方法']
-                                        elif not result_df.at[idx, '回答方法']:
-                                            result_df.at[idx, '回答方法'] = '運営コメント'
-                        
-                        # 列の順序を調整（回答状況を一番左列、回答方法を右隣に）
-                        cols = ['回答状況', '回答方法'] + [col for col in result_df.columns if col not in ['回答状況', '回答方法']]
-                        result_df = result_df[cols]
-                        
-                        # CSV生成前に、データフレーム全体でnanを処理
-                        # すべての列でNaN値を空文字列に変換
-                        result_df = result_df.fillna('')
-                        
-                        # 文字列として"nan"が入っている場合も空文字列に変換（大文字小文字を区別しない）
-                        for col in result_df.columns:
-                            if result_df[col].dtype == 'object':  # 文字列型の列のみ処理
-                                result_df[col] = result_df[col].astype(str).str.strip()
-                                nan_strings = ['nan', 'NaN', 'NAN', 'None', 'none', 'NONE', 'null', 'NULL', 'Null']
-                                for nan_str in nan_strings:
-                                    result_df.loc[result_df[col] == nan_str, col] = ''
-                        
-                        # 回答方法が空文字列の場合、回答状況をFalseに設定
-                        if '回答方法' in result_df.columns and '回答状況' in result_df.columns:
-                            empty_mask = result_df['回答方法'] == ''
-                            result_df.loc[empty_mask, '回答状況'] = False
-                        
-                        # 結果をセッションステートに保存
-                        st.session_state.question_answer_result = result_df
-                        
-                        # CSVを生成
-                        csv_data = generate_question_answer_csv(result_df)
-                        st.session_state.question_answer_csv_data = csv_data.encode('utf-8-sig')
+                                        result_df.at[idx, '回答方法'] = qa_result.at[idx, '回答方法']
+                        else:
+                            st.warning("⚠️ 文字起こしテキストからQ&Aデータを抽出できませんでした。")
+                    else:
+                        # 文字起こしテキストがない場合も進捗を更新
+                        current_step = 3
+                        update_progress(current_step, total_steps)
                     
-                    # 一時ファイルを削除
-                    os.unlink(question_path)
-                    if transcript_path:
-                        os.unlink(transcript_path)
-                    if manual_path:
-                        os.unlink(manual_path)
+                    # 人間が判定したCSVの回答済み情報と照合
+                    # 進捗: ステップ4 - 人間が判定したCSV照合開始
+                    current_step = 4
+                    update_progress(current_step, total_steps)
                     
-                    st.success("✓ 判定が完了しました！")
-                    st.rerun()
+                    if qa_data:
+                        st.info(f"📝 文字起こしテキストも参照して照合します（{len(qa_data)}件のQ&Aペア）")
                     
-                except Exception as e:
-                    st.error(f"エラー: {str(e)}")
-                    import traceback
-                    with st.expander("詳細なエラー情報"):
-                        st.code(traceback.format_exc())
-        else:
-            st.warning("⚠️ 文字起こしテキストファイルまたは人間が判定したCSVファイルのいずれかをアップロードしてください。")
+                    manual_result = match_questions_with_manual_csv(question_df, manual_df, qa_data)
+                    
+                    # 照合結果の統計
+                    manual_matched = manual_result['回答状況'].sum()
+                    st.info(f"✅ 人間が判定したCSVからの照合: {manual_matched}件の質問が回答済みとして判定されました")
+                    
+                    # 照合失敗の詳細情報を表示
+                    if manual_matched == 0:
+                        st.warning("⚠️ 照合が失敗しました。ターミナルのデバッグ出力を確認してください。")
+                    
+                    # 照合結果のプレビュー（最初の5件）
+                    if manual_matched > 0:
+                        matched_preview = manual_result[manual_result['回答状況']].head(5)
+                        with st.expander("🔍 照合成功した質問のプレビュー（最初の5件）"):
+                            st.dataframe(matched_preview[['回答状況', '回答方法'] + [col for col in matched_preview.columns if col not in ['回答状況', '回答方法']]], use_container_width=True)
+                    
+                    # 結果を統合（回答状況がTRUEの場合は上書き、回答方法も更新）
+                    for idx in result_df.index:
+                        if idx in manual_result.index and manual_result.at[idx, '回答状況']:
+                            result_df.at[idx, '回答状況'] = True
+                            # 回答方法が既に設定されている場合は統合（運営コメントを優先）
+                            if manual_result.at[idx, '回答方法']:
+                                result_df.at[idx, '回答方法'] = manual_result.at[idx, '回答方法']
+                            elif not result_df.at[idx, '回答方法']:
+                                result_df.at[idx, '回答方法'] = '運営コメント'
+                    
+                    # 進捗: 完了
+                    progress_bar.progress(1.0)
+                    status_text.text("✓ 判定が完了しました！")
+                    
+                    # 列の順序を調整（回答状況、アーカイブから判断した回答状況、回答方法を先頭に）
+                    priority_cols = ['回答状況', 'アーカイブから判断した回答状況', '回答方法']
+                    other_cols = [col for col in result_df.columns if col not in priority_cols]
+                    cols = priority_cols + other_cols
+                    result_df = result_df[cols]
+                    
+                    # CSV生成前に、データフレーム全体でnanを処理
+                    # すべての列でNaN値を空文字列に変換
+                    result_df = result_df.fillna('')
+                    
+                    # 文字列として"nan"が入っている場合も空文字列に変換（大文字小文字を区別しない）
+                    for col in result_df.columns:
+                        if result_df[col].dtype == 'object':  # 文字列型の列のみ処理
+                            result_df[col] = result_df[col].astype(str).str.strip()
+                            nan_strings = ['nan', 'NaN', 'NAN', 'None', 'none', 'NONE', 'null', 'NULL', 'Null']
+                            for nan_str in nan_strings:
+                                result_df.loc[result_df[col] == nan_str, col] = ''
+                    
+                    # 回答方法が空文字列の場合、回答状況をFalseに設定
+                    if '回答方法' in result_df.columns and '回答状況' in result_df.columns:
+                        empty_mask = result_df['回答方法'] == ''
+                        result_df.loc[empty_mask, '回答状況'] = False
+                    
+                    # 「アーカイブから判断した回答状況」列が存在しない場合は追加
+                    if 'アーカイブから判断した回答状況' not in result_df.columns:
+                        result_df['アーカイブから判断した回答状況'] = False
+                    
+                    # 結果をセッションステートに保存
+                    st.session_state.question_answer_result = result_df
+                    
+                    # CSVを生成
+                    csv_data = generate_question_answer_csv(result_df)
+                    st.session_state.question_answer_csv_data = csv_data.encode('utf-8-sig')
+                    
+                # 一時ファイルを削除
+                if transcript_path:
+                    os.unlink(transcript_path)
+                if manual_path:
+                    os.unlink(manual_path)
+                    
+                st.success("✓ 判定が完了しました！")
+                st.rerun()
+                
+            except Exception as e:
+                st.error(f"エラー: {str(e)}")
+                import traceback
+                with st.expander("詳細なエラー情報"):
+                    st.code(traceback.format_exc())
     else:
-        st.info("💡 質問CSVファイルをアップロードしてください。")
+        st.info("💡 人間が判定したCSVファイルをアップロードしてください。")
     
     # 結果の表示とダウンロード
     if st.session_state.question_answer_result is not None:
@@ -1201,8 +1241,24 @@ def show_question_answer_page():
         
         # 統計情報の計算
         total_questions = len(result_df)
-        answered_count = result_df['回答状況'].sum() if '回答状況' in result_df.columns else 0
-        answer_rate = (answered_count / total_questions * 100) if total_questions > 0 else 0.0
+        
+        # アーカイブから判断した回答済
+        archive_answered = result_df['アーカイブから判断した回答状況'].sum() if 'アーカイブから判断した回答状況' in result_df.columns else 0
+        
+        # 人間が判定した回答済（回答方法が「運営コメント」または「運営」の場合）
+        manual_answered = 0
+        if '回答方法' in result_df.columns and '回答状況' in result_df.columns:
+            manual_mask = (
+                (result_df['回答状況'] == True) & 
+                (result_df['回答方法'].astype(str).str.contains('運営', na=False))
+            )
+            manual_answered = manual_mask.sum()
+        
+        # 合計回答件数
+        total_answered = result_df['回答状況'].sum() if '回答状況' in result_df.columns else 0
+        
+        # 質問回答率 = 合計回答件数 / 質問件数 × 100
+        answer_rate = (total_answered / total_questions * 100) if total_questions > 0 else 0.0
         
         # 回答方法別の統計
         answer_method_counts = {}
@@ -1212,11 +1268,19 @@ def show_question_answer_page():
                 answer_method_counts = answered_df_for_stats['回答方法'].value_counts().to_dict()
         
         # 統計情報を表示
-        col1, col2 = st.columns(2)
+        col1, col2, col3 = st.columns(3)
         with col1:
-            st.metric("質問回答率", f"{answer_rate:.1f}%")
+            st.metric("質問件数", f"{total_questions}件")
         with col2:
-            st.metric("回答件数", f"{answered_count}件")
+            st.metric("合計回答件数", f"{total_answered}件")
+        with col3:
+            st.metric("質問回答率", f"{answer_rate:.1f}%")
+        
+        col4, col5 = st.columns(2)
+        with col4:
+            st.metric("人間が判定した回答済", f"{manual_answered}件")
+        with col5:
+            st.metric("アーカイブから判断した回答済", f"{archive_answered}件")
         
         # 回答方法別の統計を表示
         if answer_method_counts:
@@ -1272,6 +1336,21 @@ def generate_question_answer_csv(df: pd.DataFrame) -> str:
     if 'inserted_at' in result_df.columns:
         result_df = result_df.rename(columns={'inserted_at': '配信時間'})
     
+    # 「アーカイブから判断した回答状況」列が存在しない場合は追加
+    if 'アーカイブから判断した回答状況' not in result_df.columns:
+        result_df['アーカイブから判断した回答状況'] = False
+    
+    # 削除する列のリスト
+    columns_to_remove = ['original_text', '配信時間', 'inserted_at']
+    
+    # フロアDより（メモ）列を検出（部分一致も考慮）
+    for col in result_df.columns:
+        if 'フロアDより' in col or 'フロアDより（メモ）' in col:
+            columns_to_remove.append(col)
+    
+    # 列を削除
+    result_df = result_df.drop(columns=[col for col in columns_to_remove if col in result_df.columns])
+    
     # 回答方法がnanの場合の処理
     if '回答方法' in result_df.columns:
         # まず、NaN値を空文字列に変換
@@ -1288,27 +1367,45 @@ def generate_question_answer_csv(df: pd.DataFrame) -> str:
             empty_mask = result_df['回答方法'] == ''
             result_df.loc[empty_mask, '回答状況'] = False
     
-    # 列の順序を調整（回答状況をA列、配信時間をB列に）
-    if '回答状況' in result_df.columns and '配信時間' in result_df.columns:
-        cols = ['回答状況', '配信時間']
-        if '回答方法' in result_df.columns:
-            cols.append('回答方法')
-        # 残りの列を追加
-        for col in result_df.columns:
-            if col not in cols:
-                cols.append(col)
-        result_df = result_df[cols]
+    # 列の順序を調整（回答状況、アーカイブから判断した回答状況、回答方法を先頭に）
+    priority_cols = ['回答状況', 'アーカイブから判断した回答状況']
+    if '回答方法' in result_df.columns:
+        priority_cols.append('回答方法')
+    
+    # 残りの列を追加（削除対象の列は除外）
+    for col in result_df.columns:
+        if col not in priority_cols:
+            priority_cols.append(col)
+    result_df = result_df[priority_cols]
     
     # 統計情報の計算
     total_questions = len(result_df)
-    answered_count = result_df['回答状況'].sum() if '回答状況' in result_df.columns else 0
-    answer_rate = (answered_count / total_questions * 100) if total_questions > 0 else 0.0
+    
+    # アーカイブから判断した回答済
+    archive_answered = result_df['アーカイブから判断した回答状況'].sum() if 'アーカイブから判断した回答状況' in result_df.columns else 0
+    
+    # 人間が判定した回答済（回答方法が「運営コメント」または「運営」の場合）
+    manual_answered = 0
+    if '回答方法' in result_df.columns and '回答状況' in result_df.columns:
+        manual_mask = (
+            (result_df['回答状況'] == True) & 
+            (result_df['回答方法'].astype(str).str.contains('運営', na=False))
+        )
+        manual_answered = manual_mask.sum()
+    
+    # 合計回答件数（重複を除く）
+    total_answered = result_df['回答状況'].sum() if '回答状況' in result_df.columns else 0
+    
+    # 質問回答率 = 合計回答件数 / 質問件数 × 100
+    answer_rate = (total_answered / total_questions * 100) if total_questions > 0 else 0.0
     
     # 統計情報をCSV形式で作成
     stats_lines = []
     stats_lines.append("統計情報")
     stats_lines.append(f"質問件数,{total_questions}件")
-    stats_lines.append(f"回答件数,{answered_count}件")
+    stats_lines.append(f"合計回答件数,{total_answered}件")
+    stats_lines.append(f"人間が判定した回答済,{manual_answered}件")
+    stats_lines.append(f"アーカイブから判断した回答済,{archive_answered}件")
     stats_lines.append(f"質問回答率,{answer_rate:.1f}%")
     stats_lines.append("")  # 空行
     stats_lines.append("質問データ")

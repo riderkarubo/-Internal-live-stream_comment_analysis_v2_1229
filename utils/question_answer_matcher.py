@@ -55,6 +55,96 @@ if OPENAI_API_KEY:
         _rate_limit_monitor = None
 
 
+def match_questions_with_qa_transcript(question_df: pd.DataFrame, qa_data: List[Dict]) -> pd.DataFrame:
+    """
+    質問とQ&A形式の文字起こしテキストを照合して回答状況を判定
+    
+    Args:
+        question_df: 質問のデータフレーム
+        qa_data: Q&A形式の文字起こしテキストのパース結果
+        
+    Returns:
+        アーカイブから判断した回答状況列と回答方法列が追加されたデータフレーム
+    """
+    result_df = question_df.copy()
+    
+    # アーカイブから判断した回答状況列と回答方法列を初期化
+    result_df['アーカイブから判断した回答状況'] = False
+    result_df['回答方法'] = ''
+    
+    # 質問テキストの列名を特定
+    question_column = None
+    for col in ['original_text', 'question_text', '質問', 'コメント', 'text']:
+        if col in result_df.columns:
+            question_column = col
+            break
+    
+    if question_column is None:
+        raise ValueError("質問テキストの列が見つかりません。original_text列またはquestion_text列が必要です。")
+    
+    # デバッグ情報
+    import sys
+    print(f"DEBUG [Q&A照合] 質問数: {len(result_df)}", file=sys.stderr)
+    print(f"DEBUG [Q&A照合] Q&Aデータ数: {len(qa_data)}", file=sys.stderr)
+    print(f"DEBUG [Q&A照合] 質問列名: {question_column}", file=sys.stderr)
+    
+    matched_count = 0
+    
+    # Q&Aデータを質問番号でマップ（質問番号が一致する場合）
+    qa_by_number = {}
+    for qa in qa_data:
+        qa_by_number[qa.get('question_number', '')] = qa
+    
+    # 各質問に対して回答を検索
+    for idx, row in result_df.iterrows():
+        question_text = str(row[question_column]).strip()
+        
+        if not question_text or question_text == 'nan':
+            continue
+        
+        # 質問番号でマッチングを試す（question_number列がある場合）
+        if 'question_number' in result_df.columns:
+            question_number = str(row['question_number']).strip()
+            if question_number in qa_by_number:
+                qa = qa_by_number[question_number]
+                answer_text = qa.get('answer_text', '').strip()
+                
+                if answer_text:
+                    result_df.at[idx, 'アーカイブから判断した回答状況'] = True
+                    result_df.at[idx, '回答方法'] = '出演者'
+                    matched_count += 1
+                    print(f"DEBUG [Q&A照合] 質問番号で照合成功 - Q{question_number}: {question_text[:50]}...", file=sys.stderr)
+                    continue
+        
+        # 質問テキストでマッチングを試す
+        for qa in qa_data:
+            qa_question_text = qa.get('question_text', '').strip()
+            answer_text = qa.get('answer_text', '').strip()
+            
+            if not answer_text:
+                continue
+            
+            # 質問テキストが一致するか確認
+            if question_text == qa_question_text:
+                result_df.at[idx, 'アーカイブから判断した回答状況'] = True
+                result_df.at[idx, '回答方法'] = '出演者'
+                matched_count += 1
+                print(f"DEBUG [Q&A照合] 完全一致で照合成功 - 質問[{idx}]: {question_text[:50]}...", file=sys.stderr)
+                break
+            
+            # 部分一致で照合
+            if is_question_answered(question_text, answer_text):
+                result_df.at[idx, 'アーカイブから判断した回答状況'] = True
+                result_df.at[idx, '回答方法'] = '出演者'
+                matched_count += 1
+                print(f"DEBUG [Q&A照合] 部分一致で照合成功 - 質問[{idx}]: {question_text[:50]}... <-> 回答: {answer_text[:50]}...", file=sys.stderr)
+                break
+    
+    print(f"DEBUG [Q&A照合] 照合成功数: {matched_count}/{len(result_df)}", file=sys.stderr)
+    
+    return result_df
+
+
 def match_questions_with_transcript(question_df: pd.DataFrame, transcript_data: List[Dict]) -> pd.DataFrame:
     """
     質問CSVと文字起こしテキストを照合して回答状況を判定
@@ -122,14 +212,14 @@ def match_questions_with_transcript(question_df: pd.DataFrame, transcript_data: 
     return result_df
 
 
-def match_questions_with_manual_csv(question_df: pd.DataFrame, manual_df: pd.DataFrame, transcript_data: List[Dict] = None) -> pd.DataFrame:
+def match_questions_with_manual_csv(question_df: pd.DataFrame, manual_df: pd.DataFrame, qa_data: List[Dict] = None) -> pd.DataFrame:
     """
     質問CSVと人間が判定したCSVを照合して回答状況を判定
     
     Args:
         question_df: 質問CSVのデータフレーム
         manual_df: 人間が判定したCSVのデータフレーム
-        transcript_data: 文字起こしテキストのパース結果（オプショナル）
+        qa_data: Q&A形式の文字起こしテキストのパース結果（オプショナル）
         
     Returns:
         回答状況列と回答方法列が追加されたデータフレーム
@@ -281,8 +371,8 @@ def match_questions_with_manual_csv(question_df: pd.DataFrame, manual_df: pd.Dat
     
     print(f"DEBUG: 照合成功数: {matched_count}/{len(result_df)}", file=sys.stderr)
     
-    # FALSEで回答方法が空白のものも文字起こしテキストと照合
-    if transcript_data:
+    # FALSEで回答方法が空白のものもQ&Aデータと照合
+    if qa_data:
         false_blank_count = 0
         transcript_match_count = 0
         
@@ -310,8 +400,8 @@ def match_questions_with_manual_csv(question_df: pd.DataFrame, manual_df: pd.Dat
         
         print(f"DEBUG: FALSEで回答方法が空白の行数: {false_blank_count}", file=sys.stderr)
         
-        # これらの行の質問テキストを文字起こしテキストと照合
-        if false_blank_rows and transcript_data:
+        # これらの行の質問テキストをQ&Aデータと照合
+        if false_blank_rows and qa_data:
             for idx, row in result_df.iterrows():
                 question_text = str(row[question_column]).strip()
                 
@@ -326,26 +416,26 @@ def match_questions_with_manual_csv(question_df: pd.DataFrame, manual_df: pd.Dat
                 for false_blank_question in false_blank_rows:
                     # 質問テキストが一致するか確認
                     if question_text == false_blank_question or is_question_answered(question_text, false_blank_question):
-                        # 文字起こしテキストと照合
-                        for answer in transcript_data:
-                            answer_text = answer.get('text', '').strip()
+                        # Q&Aデータと照合
+                        for qa in qa_data:
+                            answer_text = qa.get('answer_text', '').strip()
                             
                             if not answer_text:
                                 continue
                             
-                            # 文字起こしテキストと照合
+                            # Q&Aデータと照合
                             if is_question_answered(question_text, answer_text):
                                 result_df.at[idx, '回答状況'] = True
                                 result_df.at[idx, '回答方法'] = '出演者'
                                 transcript_match_count += 1
-                                print(f"DEBUG: 文字起こしテキストとの照合成功 - 質問[{idx}]: {question_text[:50]}...", file=sys.stderr)
+                                print(f"DEBUG: Q&Aデータとの照合成功 - 質問[{idx}]: {question_text[:50]}...", file=sys.stderr)
                                 break
                         
                         # 1つの質問に対して1つのマッチが見つかったら終了
                         if result_df.at[idx, '回答状況']:
                             break
         
-        print(f"DEBUG: 文字起こしテキストとの照合成功数: {transcript_match_count}", file=sys.stderr)
+        print(f"DEBUG: Q&Aデータとの照合成功数: {transcript_match_count}", file=sys.stderr)
     
     # 列の順序を調整（回答状況を一番左列、回答方法を右隣に）
     cols = ['回答状況', '回答方法'] + [col for col in result_df.columns if col not in ['回答状況', '回答方法']]

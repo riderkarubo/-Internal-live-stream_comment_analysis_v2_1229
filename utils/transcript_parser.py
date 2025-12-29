@@ -198,3 +198,203 @@ def timecode_to_seconds(timecode: str) -> int:
         return hours * 3600 + minutes * 60 + seconds
     return 0
 
+
+def parse_qa_transcript(file_path: str) -> List[Dict]:
+    """
+    Q&A形式の文字起こしテキストファイルをパースして質問と回答を抽出
+    
+    形式例:
+    Q1: {19:08:24} 質問内容（質問者名）
+    A1: 回答内容
+    
+    Args:
+        file_path: 文字起こしテキストファイルのパス
+        
+    Returns:
+        質問と回答のペアのリスト（各要素はタイムコード、質問内容、質問者名、回答内容を含む辞書）
+    """
+    qa_pairs = []
+    
+    # 質問行のパターン（例: Q1: {19:08:24} 質問内容（質問者名））
+    question_pattern = re.compile(r'Q(\d+):\s*\{(\d{2}:\d{2}:\d{2})\}\s*(.+?)(?:\s*（(.+?)）)?$')
+    
+    # 回答行のパターン（例: A1: 回答内容）
+    answer_pattern = re.compile(r'A(\d+):\s*(.+)$')
+    
+    current_question = None
+    current_answer = None
+    skipped_count = 0
+    
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        
+        total_lines = len(lines)
+        print(f"DEBUG [Q&Aパース] ファイルを読み込みました: {total_lines}行", file=sys.stderr)
+        
+        # 行単位で処理
+        for line_num, line in enumerate(lines, start=1):
+            line = line.strip()
+            
+            # 空行の場合は次の行へ
+            if not line:
+                # 空行で区切られたセクションの終了を検出
+                if current_question and current_answer:
+                    # データ検証: タイムコード、質問、回答がすべて存在するか確認
+                    if _validate_qa_data(current_question, current_answer):
+                        qa_pairs.append({
+                            'question_number': current_question['number'],
+                            'timecode': current_question['timecode'],
+                            'question_text': current_question['text'],
+                            'questioner': current_question.get('questioner', ''),
+                            'answer_text': current_answer['text']
+                        })
+                    else:
+                        skipped_count += 1
+                        print(f"警告: 行{line_num}付近のQ&Aデータが無効のためスキップしました", file=sys.stderr)
+                    
+                    # 状態をリセット
+                    current_question = None
+                    current_answer = None
+                continue
+            
+            # 質問行を検出
+            question_match = question_pattern.match(line)
+            if question_match:
+                # 前のQ&Aペアを保存（空行で区切られていない場合）
+                if current_question and current_answer:
+                    if _validate_qa_data(current_question, current_answer):
+                        qa_pairs.append({
+                            'question_number': current_question['number'],
+                            'timecode': current_question['timecode'],
+                            'question_text': current_question['text'],
+                            'questioner': current_question.get('questioner', ''),
+                            'answer_text': current_answer['text']
+                        })
+                    else:
+                        skipped_count += 1
+                        print(f"警告: 行{line_num}付近のQ&Aデータが無効のためスキップしました", file=sys.stderr)
+                
+                # 新しい質問を設定
+                question_number = question_match.group(1)
+                timecode = question_match.group(2)
+                question_text = question_match.group(3).strip()
+                questioner = question_match.group(4) if question_match.group(4) else ''
+                
+                current_question = {
+                    'number': question_number,
+                    'timecode': timecode,
+                    'text': question_text,
+                    'questioner': questioner
+                }
+                current_answer = None
+                continue
+            
+            # 回答行を検出
+            answer_match = answer_pattern.match(line)
+            if answer_match:
+                answer_number = answer_match.group(1)
+                answer_text = answer_match.group(2).strip()
+                
+                # 質問番号と回答番号が一致するか確認
+                if current_question and current_question['number'] == answer_number:
+                    current_answer = {
+                        'number': answer_number,
+                        'text': answer_text
+                    }
+                else:
+                    # 番号が一致しない場合は警告
+                    print(f"警告: 行{line_num}で回答番号が一致しません（質問: {current_question['number'] if current_question else 'なし'}, 回答: {answer_number}）", file=sys.stderr)
+                continue
+        
+        # 最後のQ&Aペアを保存（ファイル終端の場合）
+        if current_question and current_answer:
+            if _validate_qa_data(current_question, current_answer):
+                qa_pairs.append({
+                    'question_number': current_question['number'],
+                    'timecode': current_question['timecode'],
+                    'question_text': current_question['text'],
+                    'questioner': current_question.get('questioner', ''),
+                    'answer_text': current_answer['text']
+                })
+            else:
+                skipped_count += 1
+                print(f"警告: ファイル終端のQ&Aデータが無効のためスキップしました", file=sys.stderr)
+        
+        # デバッグ情報を出力
+        print(f"DEBUG [Q&Aパース] パース完了: {len(qa_pairs)}件のQ&Aペアを抽出しました", file=sys.stderr)
+        print(f"DEBUG [Q&Aパース] スキップされたデータ: {skipped_count}件", file=sys.stderr)
+        
+        # サンプルデータを出力
+        if len(qa_pairs) > 0:
+            print(f"DEBUG [Q&Aパース] 最初の3件のサンプル:", file=sys.stderr)
+            for i, qa in enumerate(qa_pairs[:3], start=1):
+                print(f"  [{i}] Q{qa['question_number']}: {qa['timecode']} - {qa['question_text'][:50]}...", file=sys.stderr)
+                print(f"      A{qa['question_number']}: {qa['answer_text'][:50]}...", file=sys.stderr)
+        
+    except FileNotFoundError:
+        print(f"エラー: ファイルが見つかりません: {file_path}", file=sys.stderr)
+        raise
+    except Exception as e:
+        print(f"エラー: ファイルのパース中にエラーが発生しました: {str(e)}", file=sys.stderr)
+        raise
+    
+    return qa_pairs
+
+
+def extract_questions_from_transcript(file_path: str) -> List[Dict]:
+    """
+    文字起こしテキストファイルから質問のみを抽出
+    
+    Args:
+        file_path: 文字起こしテキストファイルのパス
+        
+    Returns:
+        質問のリスト（各要素はタイムコード、質問内容、質問者名を含む辞書）
+    """
+    qa_pairs = parse_qa_transcript(file_path)
+    
+    # 質問のみを抽出
+    questions = []
+    for qa in qa_pairs:
+        questions.append({
+            'question_number': qa['question_number'],
+            'timecode': qa['timecode'],
+            'question_text': qa['question_text'],
+            'questioner': qa.get('questioner', '')
+        })
+    
+    print(f"DEBUG [質問抽出] {len(questions)}件の質問を抽出しました", file=sys.stderr)
+    
+    return questions
+
+
+def _validate_qa_data(question: Dict, answer: Dict) -> bool:
+    """
+    Q&Aデータの検証（タイムコード、質問、回答の存在確認）
+    
+    Args:
+        question: 質問データの辞書
+        answer: 回答データの辞書
+        
+    Returns:
+        検証が成功した場合True
+    """
+    # タイムコードの検証
+    if not question or 'timecode' not in question:
+        return False
+    if not question['timecode'] or not question['timecode'].strip():
+        return False
+    
+    # 質問テキストの検証
+    if 'text' not in question or not question['text'] or not question['text'].strip():
+        return False
+    
+    # 回答テキストの検証
+    if not answer or 'text' not in answer:
+        return False
+    if not answer['text'] or not answer['text'].strip():
+        return False
+    
+    return True
+

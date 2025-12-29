@@ -867,7 +867,8 @@ def analyze_comment_combined(comment_text: str, username: str, guest_id=None, us
                     raise Exception(f"レート制限エラーが発生しました。処理を中断して、続きから再開してください。エラー詳細: {error_str_fallback}")
                 # その他のエラーはデフォルト値を返す
                 print("DEBUG [統合分析] デフォルト値を返す", file=sys.stderr)
-                return ("絵文字のみ", "どちらでもない")
+                tokens_info = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                return ("絵文字のみ", "どちらでもない", tokens_info)
 
 
 def _analyze_single_comment(idx, row, rate_limit_monitor):
@@ -911,6 +912,7 @@ def _analyze_single_comment(idx, row, rate_limit_monitor):
         result_row = row.to_dict()
         result_row["チャットの属性"] = "絵文字のみ"
         result_row["チャット感情"] = "どちらでもない"
+        result_row["_tokens_info"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         return (idx, result_row)
 
 
@@ -1058,7 +1060,15 @@ def analyze_all_comments(df, progress_callback=None, save_callback=None, check_c
                         result_row = row.to_dict()
                         result_row["チャットの属性"] = "絵文字のみ"
                         result_row["チャット感情"] = "どちらでもない"
+                        result_row["_tokens_info"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
                         with results_lock:
+                            # トークン使用量を累積（エラー時は0）
+                            if "_tokens_info" in result_row:
+                                tokens_info = result_row.pop("_tokens_info")
+                                total_prompt_tokens += tokens_info.get("prompt_tokens", 0)
+                                total_completion_tokens += tokens_info.get("completion_tokens", 0)
+                                total_tokens += tokens_info.get("total_tokens", 0)
+                            
                             results_dict[batch_idx] = result_row
                             completed_count += 1
                             if progress_callback:
@@ -1083,6 +1093,10 @@ def analyze_all_comments(df, progress_callback=None, save_callback=None, check_c
         print(f"\n警告: レート制限エラーが{rate_limit_error_count}回発生しました。", file=sys.stderr)
     else:
         print("\n✓ レート制限エラーは発生しませんでした（8並列処理で正常に動作しました）。", file=sys.stderr)
+    
+    # デバッグ: トークン使用量の情報を出力
+    print(f"\n[デバッグ] トークン使用量 - 入力: {total_prompt_tokens:,}, 出力: {total_completion_tokens:,}, 合計: {total_tokens:,}", file=sys.stderr)
+    print(f"[デバッグ] 分析完了コメント数: {len(results):,}, 総コメント数: {total}", file=sys.stderr)
     
     result_df = pd.DataFrame(results)
     
