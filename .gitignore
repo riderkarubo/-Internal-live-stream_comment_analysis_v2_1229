@@ -53,4 +53,7 @@ Thumbs.db
 output/
 *.xlsx
 
+# OMC状態ファイル（セッションキャッシュ・アクセス履歴。commit対象外）
+.omc/
+
 
